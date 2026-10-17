@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import tree_sitter_cpp
 from tree_sitter import Language, Node, Parser
 
@@ -40,6 +41,20 @@ class DriverContractValidator:
 
         source = test_body.encode("utf-8")
         tree = self._parser.parse(source)
+
+        # Tree-sitter accepts a body-only translation unit and detects malformed
+        # C++ (for example, a string literal with an unterminated escape) before
+        # wasting an AkaUT compile attempt.
+        if tree.root_node.has_error:
+            violations.append(
+                ContractViolation(
+                    code="CPP_SYNTAX_ERROR",
+                    message="C++ test body is syntactically malformed.",
+                    severity="ERROR",
+                )
+            )
+
+        violations.extend(_tinyxml2_project_guards(tree.root_node, source))
 
         if _has_main_definition(tree.root_node, source):
             violations.append(
@@ -121,6 +136,61 @@ class DriverContractValidator:
 
         return violations
 
+
+
+# C++ API facts validated against tinyxml2's actual declarations. These are
+# conservative structural checks, not a substitute for compiler type-checking.
+_XML_ELEMENT_DEFAULT = re.compile(
+    r"\b(?:tinyxml2\s*::\s*)?XMLElement\s+[A-Za-z_]\w*\s*(?:;|\{\s*\})"
+)
+_ABSTRACT_XML_NODE = re.compile(
+    r"\b(?:tinyxml2\s*::\s*)?XMLNode\s+[A-Za-z_]\w*\s*(?:;|\(|\{)"
+    r"|\bnew\s+(?:tinyxml2\s*::\s*)?XMLNode\s*[\(\{]"
+)
+
+
+def _tinyxml2_project_guards(root: Node, source: bytes) -> list[ContractViolation]:
+    """Reject obvious invalid class construction; inspect only AST code nodes.
+
+    The emitted guards deliberately require a tinyxml2 qualifier somewhere in
+    the body so unrelated projects with coincidental names remain unaffected.
+    """
+    src = source.decode("utf8")
+    if "tinyxml2::" not in src:
+        return []
+    violations = []
+    # C++ expression bodies may contain comments and strings. Only inspect
+    # declaration / new-expression nodes, not arbitrary textual occurrences.
+    declarations = _collect_nodes(root, {"declaration", "new_expression"})
+    if any(_XML_ELEMENT_DEFAULT.search(_node_text(n, source)) for n in declarations):
+        violations.append(
+            ContractViolation(
+                code="TINYXML2_XMLELEMENT_DEFAULT_CTOR",
+                message="tinyxml2::XMLElement has no zero-argument constructor. Use doc.NewElement(...) or an explicit XMLDocument* ctor in white-box.",
+                severity="ERROR",
+            )
+        )
+    if any(_ABSTRACT_XML_NODE.search(_node_text(n, source)) for n in declarations):
+        violations.append(
+            ContractViolation(
+                code="TINYXML2_ABSTRACT_XMLNODE",
+                message="tinyxml2::XMLNode is abstract; instantiate a concrete node via XMLDocument factory methods.",
+                severity="ERROR",
+            )
+        )
+    return violations
+
+
+def _collect_nodes(root: Node, allowed: set[str]) -> list[Node]:
+    collected = []
+    def walk(node: Node) -> None:
+        if node.type in allowed:
+            collected.append(node)
+            return
+        for child in node.children:
+            walk(child)
+    walk(root)
+    return collected
 
 def _has_node_type(node: Node, node_type: str) -> bool:
     if node.type == node_type:
