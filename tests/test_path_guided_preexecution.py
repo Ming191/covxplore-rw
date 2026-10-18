@@ -128,3 +128,114 @@ def test_mismatch_feedback_is_limited_and_omits_full_matches():
     assert "matched" not in feedback
     assert feedback.count("\n- ") == 3
     assert "bad-3" not in feedback
+
+
+def test_out_of_order_events_cannot_be_counted_as_full_path():
+    candidate = _candidate("order", [(1, "TRUE"), (2, "FALSE"), (3, "TRUE")])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 3, "branch": "TRUE"},
+        {"nodeId": 1, "branch": "TRUE"},
+        {"nodeId": 2, "branch": "FALSE"},
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.supported_hypotheses == 2
+    assert prediction.branch_support_pct == 66.6667
+    assert prediction.full_path_match is False
+    assert prediction.first_unsupported_index == 2
+
+
+def test_compound_leaves_and_cfg_branches_match_real_akaut_trace_layout():
+    candidate = _candidate("loop", [
+        (29, "TRUE"), (30, "TRUE"), (7, "FALSE"), (16, "FALSE")
+    ])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 29, "decisionRole": "condition", "conditionValue": True},
+        {"nodeId": 30, "decisionRole": "condition", "conditionValue": True},
+        {"nodeId": 7},  # no branch yet: preliminary instrumentation marker
+        {"nodeId": 7, "branch": "FALSE"},
+        {"nodeId": 16},
+        {"nodeId": 16, "branch": "TRUE"},
+        {"nodeId": 29, "decisionRole": "condition", "conditionValue": True},
+        {"nodeId": 30, "decisionRole": "condition", "conditionValue": True},
+        {"nodeId": 7, "branch": "FALSE"},
+        {"nodeId": 16, "branch": "FALSE"},
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.full_path_match is True
+    assert prediction.supported_hypotheses == 4
+    assert prediction.first_unsupported_index is None
+
+
+def test_conflicting_instrumentation_must_not_be_guessed():
+    candidate = _candidate("conflict", [(3, "FALSE")])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 3, "branch": "TRUE", "conditionValue": False}
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.full_path_match is None
+    assert prediction.branch_support_pct is None
+    assert prediction.first_unsupported_index is None
+
+
+def test_no_trace_data_is_unknown_not_zero_percent_mismatch():
+    candidate = _candidate("missing", [(29, "TRUE"), (30, "FALSE")])
+    for trace in (
+        None,
+        TraceSummary(targetFunctionConditionSteps=[]),
+        TraceSummary(targetFunctionConditionSteps=[{"nodeId": 29}, {"nodeId": 30}]),
+    ):
+        prediction = PathGuidance.score(candidate, trace)
+        assert prediction.full_path_match is None
+        assert prediction.branch_support_pct is None
+        assert prediction.first_unsupported_index is None
+
+
+def test_unseen_target_is_unverified_and_feedback_makes_it_explicit():
+    candidate = _candidate("unseen", [(29, "TRUE"), (30, "TRUE"), (45, "FALSE")])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 29, "decisionRole": "condition", "conditionValue": True},
+        {"nodeId": 30, "decisionRole": "condition", "conditionValue": True},
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.full_path_match is None
+    assert prediction.supported_hypotheses == 2
+    assert prediction.first_unsupported_index == 2
+    result = type("Result", (), {})()
+    result.test_name = "unseen"
+    result.path_prediction = prediction
+    result.trace_summary = trace
+    feedback = PathGuidance.mismatch_feedback([result])
+    assert "full_match=unknown" in feedback
+    assert "nodeId=45 expected=FALSE, observed=NOT_OBSERVED" in feedback
+
+
+def test_contradictory_branch_is_not_hidden_by_later_loop_events():
+    candidate = _candidate("contradiction", [(3, "FALSE")])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 3, "branch": "TRUE",
+         "runtimeValues": [{"expression": "ch", "value": "x"}]},
+        {"nodeId": 3, "branch": "TRUE"},
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.full_path_match is False
+    assert prediction.first_unsupported_index == 0
+    result = type("Result", (), {})()
+    result.test_name = "contradiction"
+    result.path_prediction = prediction
+    result.trace_summary = trace
+    feedback = PathGuidance.mismatch_feedback([result])
+    assert "observed=TRUE" in feedback
+    assert 'runtime: ch="x"' in feedback
+
+
+def test_unordered_support_cannot_inflate_repeated_loop_events():
+    candidate = _candidate("repeated", [(6, "TRUE"), (6, "FALSE"), (9, "TRUE")])
+    trace = TraceSummary(targetFunctionConditionSteps=[
+        {"nodeId": 6, "branch": "FALSE"},
+        {"nodeId": 9, "branch": "TRUE"},
+        {"nodeId": 6, "branch": "TRUE"},
+    ])
+    prediction = PathGuidance.score(candidate, trace)
+    assert prediction.full_path_match is False
+    assert prediction.supported_hypotheses == 2
+    assert prediction.first_unsupported_index is not None

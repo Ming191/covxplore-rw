@@ -34,9 +34,9 @@ class PromptBuilder:
                 function_path=function_path,
                 workflow=str(load_catalog()["workflow"]),
                 batch_requirement=(
-                    "Return 1-5 candidates, at most one per provided path_id."
+                    "Return 1-4 candidates, at most one per provided path_id."
                     if self.technique == ReasoningTechnique.PATH_GUIDED
-                    else "Return 1-8 focused candidates and omit path metadata."
+                    else "Return 1-4 focused candidates and omit path metadata."
                 ),
             ),
             catalog_text("task", "context").format(content=static_context_text),

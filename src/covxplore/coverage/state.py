@@ -206,6 +206,8 @@ class CoverageState:
 
     def _statement_gain(self, result: TestResult) -> int:
         uncovered = self._uncovered_statement_ids(result)
+        if self._total_statements and result.statement_coverage.total != self._total_statements:
+            uncovered = None
         if uncovered is None:
             return max(result.statement_coverage.visited - self._best_statement_visited, 0)
         if self._cumulative_uncovered_stmt_ids is None:
@@ -214,6 +216,8 @@ class CoverageState:
 
     def _branch_gain(self, result: TestResult) -> int:
         uncovered = self._uncovered_branch_keys(result)
+        if self._total_branches and result.branch_coverage.total != self._total_branches:
+            uncovered = None
         if uncovered is None:
             return max(result.branch_coverage.visited - self._best_branch_visited, 0)
         if self._cumulative_uncovered_branch_keys is None:
@@ -222,20 +226,42 @@ class CoverageState:
 
     @staticmethod
     def _uncovered_statement_ids(result: TestResult) -> set[int] | None:
-        ids = {statement.node_id for statement in result.unvisited_statements if statement.node_id is not None}
-        return ids if ids or not result.unvisited_statements else None
+        """An empty/unavailable list is not proof of complete coverage.
+
+        Only trust an empty set when AkaUT's own counters confirm full
+        coverage. Partial node-ID payloads use the conservative count fallback.
+        """
+        entries = result.unvisited_statements
+        detail = result.statement_coverage
+        if not entries:
+            return set() if detail.total > 0 and detail.visited == detail.total else None
+        if any(item.node_id is None for item in entries):
+            return None
+        ids = {item.node_id for item in entries}
+        # Partial lists are only hints. Never infer covered nodes from them.
+        if detail.total <= 0 or len(ids) + detail.visited != detail.total:
+            return None
+        return ids
 
     @staticmethod
     def _uncovered_branch_keys(result: TestResult) -> set[tuple[int, bool]] | None:
-        if result.unvisited_branches and not any(branch.node_id is not None for branch in result.unvisited_branches):
+        entries = result.unvisited_branches
+        detail = result.branch_coverage
+        if not entries:
+            return set() if detail.total > 0 and detail.visited == detail.total else None
+        if any(branch.node_id is None for branch in entries):
             return None
-        return {
+        missing = {
             (branch.node_id, side)
-            for branch in result.unvisited_branches
-            if branch.node_id is not None
+            for branch in entries
             for side, visited in ((True, branch.true_visited), (False, branch.false_visited))
             if not visited
         }
+        # Some AkaUT responses omit branch-side details. Treat them as unknown
+        # unless the ID set and counters agree exactly.
+        if detail.total <= 0 or len(missing) + detail.visited != detail.total:
+            return None
+        return missing
 
     def _covered_statements(self, tests: list[TestResult]) -> int:
         if self._total_statements == 0:
@@ -326,6 +352,8 @@ class CoverageState:
 
     def _update_statement_intersection(self, result: TestResult) -> None:
         uncovered = self._uncovered_statement_ids(result)
+        if self._total_statements and result.statement_coverage.total != self._total_statements:
+            return
         if uncovered is None:
             return
         for statement in result.unvisited_statements:
@@ -338,6 +366,8 @@ class CoverageState:
 
     def _update_branch_intersection(self, result: TestResult) -> None:
         uncovered = self._uncovered_branch_keys(result)
+        if self._total_branches and result.branch_coverage.total != self._total_branches:
+            return
         if uncovered is None:
             return
         for branch in result.unvisited_branches:

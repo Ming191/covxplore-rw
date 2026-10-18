@@ -46,7 +46,7 @@ class PathGuidedTestAction(GenerateTestAction):
 class PathGuidedTestBatchAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    candidates: list[PathGuidedTestAction] = Field(..., min_length=1, max_length=5)
+    candidates: list[PathGuidedTestAction] = Field(..., min_length=1, max_length=4)
 
 
 class GenerateTestBatchAction(BaseModel):
@@ -57,9 +57,9 @@ class GenerateTestBatchAction(BaseModel):
     candidates: list[GenerateTestAction] = Field(
         ...,
         min_length=1,
-        max_length=8,
+        max_length=4,
         description=(
-            "One to eight distinct test candidates. Use fewer when fewer useful "
+            "One to four distinct test candidates. Use fewer when fewer useful "
             "coverage gaps remain."
         ),
     )

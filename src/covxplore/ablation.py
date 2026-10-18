@@ -9,7 +9,7 @@ from rich.table import Table
 from covxplore.config import get_settings
 from covxplore.experiment import flat_row
 from covxplore.generator import GenerationConfig, GenerationResult, generate
-from covxplore.prompts.registry import VARIANTS
+from covxplore.prompts.registry import get_reasoning_variants, get_variant
 
 
 class AblationRunner:
@@ -40,8 +40,11 @@ class AblationRunner:
             Number of repetitions per variant. Defaults to ``Settings.ablation_repeat``.
         """
         cfg = get_settings()
-        variants = variants or list(VARIANTS.keys())
+        requested = variants if variants is not None else get_reasoning_variants()
+        variants = list(dict.fromkeys(get_variant(name).value for name in requested))
         repeat = repeat if repeat is not None else cfg.ablation_repeat
+        if not variants or repeat < 1:
+            raise ValueError("At least one variant and a positive repeat count are required")
 
         results: list[GenerationResult] = []
         total = len(variants) * repeat

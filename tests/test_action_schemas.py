@@ -5,6 +5,7 @@ from covxplore.agents.schemas import (
     GenerateTestAction,
     GenerateTestBatchAction,
     PathGuidedTestAction,
+    PathGuidedTestBatchAction,
 )
 
 
@@ -53,11 +54,31 @@ def test_path_guided_action_requires_compact_path_metadata():
         )
 
 
-def test_generate_test_batch_accepts_at_most_eight_candidates():
+def test_generate_test_batch_accepts_at_most_four_candidates():
     GenerateTestBatchAction.model_validate(
-        {"candidates": [{"test_name": f"t{i}", "test_body": "f();"} for i in range(8)]}
+        {"candidates": [{"test_name": f"t{i}", "test_body": "f();"} for i in range(4)]}
     )
     with pytest.raises(ValidationError):
         GenerateTestBatchAction.model_validate(
-            {"candidates": [{"test_name": f"t{i}", "test_body": "f();"} for i in range(9)]}
+            {"candidates": [{"test_name": f"t{i}", "test_body": "f();"} for i in range(5)]}
         )
+
+
+def _path_candidates(count):
+    return {
+        "candidates": [
+            {
+                "test_name": f"p{i}",
+                "test_body": "f();",
+                "path_id": f"p{i}",
+                "expected_path": [{"node_id": 1, "outcome": "TRUE"}],
+            }
+            for i in range(count)
+        ]
+    }
+
+
+def test_path_guided_batch_accepts_at_most_four_candidates():
+    PathGuidedTestBatchAction.model_validate(_path_candidates(4))
+    with pytest.raises(ValidationError):
+        PathGuidedTestBatchAction.model_validate(_path_candidates(5))

@@ -36,7 +36,7 @@ class EncodedTestAction(_StrictModel):
 
 
 class EncodedTestBatchResult(_StrictModel):
-    candidates: list[EncodedTestAction] = Field(..., min_length=1, max_length=8)
+    candidates: list[EncodedTestAction] = Field(..., min_length=1, max_length=4)
 
     def decode(self) -> GenerateTestBatchAction:
         return GenerateTestBatchAction(candidates=[item.decode() for item in self.candidates])
@@ -44,12 +44,12 @@ class EncodedTestBatchResult(_StrictModel):
 
 class EncodedChainOfThoughtResult(_StrictModel):
     reasoning: str = Field(..., min_length=1)
-    candidates: list[EncodedTestAction] = Field(..., min_length=1, max_length=8)
+    candidates: list[EncodedTestAction] = Field(..., min_length=1, max_length=4)
 
 
 class ChainOfThoughtResult(_StrictModel):
     reasoning: str = Field(..., min_length=1)
-    candidates: list[GenerateTestAction] = Field(..., min_length=1, max_length=8)
+    candidates: list[GenerateTestAction] = Field(..., min_length=1, max_length=4)
 
 
 class PathGuidedCandidate(GenerateTestAction):
@@ -68,14 +68,14 @@ class EncodedPathGuidedCandidate(EncodedTestAction):
 
 
 class EncodedPathGuidedResult(_StrictModel):
-    candidates: list[EncodedPathGuidedCandidate] = Field(..., min_length=1, max_length=5)
+    candidates: list[EncodedPathGuidedCandidate] = Field(..., min_length=1, max_length=4)
 
     def decode(self) -> "PathGuidedResult":
         return PathGuidedResult(candidates=[item.decode() for item in self.candidates])
 
 
 class PathGuidedResult(_StrictModel):
-    candidates: list[PathGuidedCandidate] = Field(..., min_length=1, max_length=5)
+    candidates: list[PathGuidedCandidate] = Field(..., min_length=1, max_length=4)
 
 
 class ContextAction(_StrictModel):

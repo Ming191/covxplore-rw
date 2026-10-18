@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
 import json
 
@@ -68,30 +67,72 @@ class PathGuidance:
 
     @staticmethod
     def score(candidate: PathGuidedTestAction, trace: TraceSummary | None) -> PathPrediction:
+        """Score only observable, ordered CFG outcomes.
+
+        Match repetitions across loop iterations in order. Never treat a missing
+        instrumentation event as evidence that the opposite branch executed.
+        """
+        prediction = PathGuidance.pending(candidate)
+        if trace is None:
+            return prediction
+
         expected = PathGuidance._path(candidate)
         actual = [
             outcome
-            for step in (trace.target_function_condition_steps if trace else [])
+            for step in trace.target_function_condition_steps
             if (outcome := PathGuidance._observed_outcome(step)) is not None
         ]
-        remaining = Counter(actual)
-        supported: list[bool] = []
-        for hypothesis in expected:
-            found = remaining[hypothesis] > 0
-            supported.append(found)
-            if found:
-                remaining[hypothesis] -= 1
+        if not actual:
+            return prediction
 
-        count = sum(supported)
-        prediction = PathGuidance.pending(candidate)
-        prediction.supported_hypotheses = count
-        prediction.branch_support_pct = round(count / len(expected) * 100, 4)
-        prediction.full_path_match = PathGuidance._is_ordered_subsequence(expected, actual)
-        prediction.first_unsupported_index = next(
-            (index for index, found in enumerate(supported) if not found),
-            None,
+        matched_indices = PathGuidance._ordered_matching_indices(expected, actual)
+        matched = len(matched_indices)
+        prediction.supported_hypotheses = matched
+        prediction.branch_support_pct = round(matched / len(expected) * 100, 4)
+        if matched == len(expected):
+            prediction.full_path_match = True
+            return prediction
+
+        first_missing = next(i for i in range(len(expected)) if i not in matched_indices)
+        prediction.first_unsupported_index = first_missing
+
+        node_id = expected[first_missing][0]
+        prediction.full_path_match = (
+            False if any(node == node_id for node, _ in actual) else None
         )
         return prediction
+
+    @staticmethod
+    def _ordered_matching_indices(
+        expected: tuple[PathKey, ...], actual: list[PathKey]
+    ) -> set[int]:
+        """Find a maximum ordered alignment (LCS), tolerating extra loop events.
+
+        An unordered Counter incorrectly credits backwards events as full path
+        support and may leave first_unsupported_index unset on a mismatch.
+        """
+        n, m = len(expected), len(actual)
+        lengths = [[0] * (m + 1) for _ in range(n + 1)]
+        for i in range(n - 1, -1, -1):
+            row, following = lengths[i], lengths[i + 1]
+            for j in range(m - 1, -1, -1):
+                row[j] = (
+                    1 + following[j + 1]
+                    if expected[i] == actual[j]
+                    else max(following[j], row[j + 1])
+                )
+        aligned: set[int] = set()
+        i = j = 0
+        while i < n and j < m:
+            if expected[i] == actual[j] and lengths[i][j] == 1 + lengths[i + 1][j + 1]:
+                aligned.add(i)
+                i += 1
+                j += 1
+            elif lengths[i][j + 1] >= lengths[i + 1][j]:
+                j += 1
+            else:
+                i += 1
+        return aligned
 
     @staticmethod
     def mismatch_feedback(results: list[TestResult], limit: int = 3) -> str:
@@ -99,15 +140,16 @@ class PathGuidance:
         for result in results:
             prediction = result.path_prediction
             index = prediction.first_unsupported_index if prediction else None
-            if prediction is None or prediction.full_path_match is not False or index is None:
+            if prediction is None or prediction.full_path_match is True or index is None:
                 continue
             expected = prediction.expected_path[index]
             observed, values = PathGuidance._diagnostic_at(
-                result.trace_summary, expected.node_id
+                result.trace_summary, expected.node_id, expected.outcome
             )
+            match_status = "false" if prediction.full_path_match is False else "unknown"
             line = (
                 f"- {result.test_name} [{prediction.path_id}]: "
-                f"support={prediction.branch_support_pct}%, full_match=false; "
+                f"support={prediction.branch_support_pct}%, full_match={match_status}; "
                 f"first_unsupported[{index}]: nodeId={expected.node_id} "
                 f"expected={expected.outcome}, observed={observed or 'NOT_OBSERVED'}"
             )
@@ -123,19 +165,26 @@ class PathGuidance:
 
     @staticmethod
     def _diagnostic_at(
-        trace: TraceSummary | None, node_id: int
+        trace: TraceSummary | None, node_id: int, expected: str | None = None
     ) -> tuple[str | None, list[RuntimeValue]]:
-        observed = None
-        values: list[RuntimeValue] = []
-        for step in trace.target_function_condition_steps if trace else []:
-            if step.node_id != node_id:
-                continue
-            outcome = PathGuidance._observed_outcome(step)
-            if outcome is not None:
-                observed = outcome[1]
-            if step.runtime_values:
-                values = step.runtime_values
-        return observed, values
+        """Prefer a contradictory observation over a later unrelated loop visit."""
+        same_node = [
+            step for step in (trace.target_function_condition_steps if trace else [])
+            if step.node_id == node_id
+        ]
+        for step in same_node:
+            observed = PathGuidance._observed_outcome(step)
+            if observed is not None and expected is not None and observed[1] != expected:
+                return observed[1], step.runtime_values
+        for step in same_node:
+            observed = PathGuidance._observed_outcome(step)
+            if observed is not None:
+                return ("OUT_OF_ORDER" if expected == observed[1] else observed[1]), step.runtime_values
+        if same_node:
+            return "UNOBSERVABLE", next(
+                (step.runtime_values for step in same_node if step.runtime_values), []
+            )
+        return None, []
 
     @staticmethod
     def _compact_value(value: RuntimeValue) -> str:
@@ -150,11 +199,23 @@ class PathGuidance:
     def _observed_outcome(step: TargetFunctionConditionStep) -> PathKey | None:
         if step.node_id is None:
             return None
-        if step.branch is not None:
-            return step.node_id, str(step.branch).upper()
-        if step.condition_value is not None:
-            return step.node_id, "TRUE" if step.condition_value else "FALSE"
-        return None
+        # For instrumented compound-decision leaves, conditionValue records
+        # the actual short-circuit operand outcome while branch can be absent.
+        def normalized(value: str | bool | None) -> str | None:
+            if isinstance(value, bool):
+                return "TRUE" if value else "FALSE"
+            if isinstance(value, str) and value.strip().upper() in {"TRUE", "FALSE"}:
+                return value.strip().upper()
+            return None
+
+        leaf = normalized(step.condition_value)
+        branch = normalized(step.branch)
+        if step.decision_role == "condition" and leaf is not None:
+            return step.node_id, leaf
+        if branch is not None and leaf is not None and branch != leaf:
+            return None  # conflicting instrumentation: do not guess
+        outcome = branch or leaf
+        return (step.node_id, outcome) if outcome is not None else None
 
     @staticmethod
     def _is_ordered_subsequence(expected: tuple[PathKey, ...], actual: list[PathKey]) -> bool:

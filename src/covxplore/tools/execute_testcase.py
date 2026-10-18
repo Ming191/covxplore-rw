@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -9,7 +10,11 @@ from typing import Any, Mapping
 from crewai.tools import BaseTool
 from pydantic import BaseModel, PrivateAttr, ValidationError
 
-from covxplore.agents.schemas import GenerateTestAction, GenerateTestBatchAction
+from covxplore.agents.schemas import (
+    GenerateTestAction, GenerateTestBatchAction,
+    PathGuidedTestAction, PathGuidedTestBatchAction,
+)
+from covxplore.generation.path_guidance import PathGuidance
 from covxplore.api_client import AkaUTError, ExecuteResult
 from covxplore.config import get_settings
 from covxplore.coverage.gap_analyzer import GapAnalyzer
@@ -70,7 +75,7 @@ class ExecuteTestcaseBatchTool(BaseTool):
 
     name: str = "execute_testcase_batch"
     description: str = (
-        "Compile and execute one to eight C++ test driver bodies for the active target function. "
+        "Compile and execute one to four C++ test driver bodies for the active target function. "
         "Returns accepted tests, redundant rejections, execution failures, suite coverage, "
         "and remaining gap guidance."
     )
@@ -105,7 +110,12 @@ class ExecuteTestcaseBatchTool(BaseTool):
             )
 
         try:
-            batch = GenerateTestBatchAction.model_validate({"candidates": candidates})
+            batch_type = (
+                PathGuidedTestBatchAction
+                if any(isinstance(c, PathGuidedTestAction) for c in candidates)
+                else GenerateTestBatchAction
+            )
+            batch = batch_type.model_validate({"candidates": candidates})
         except ValidationError as exc:
             return "[ACTION_ERROR] Invalid execute_testcase_batch action:\n" + "\n".join(
                 f"- {_format_validation_error(error)}" for error in exc.errors()
@@ -115,9 +125,16 @@ class ExecuteTestcaseBatchTool(BaseTool):
         for candidate in batch.candidates:
             violations = self._validator.validate(candidate.test_body)
             if any(violation.severity == "ERROR" for violation in violations):
-                results.append(_contract_error_result(candidate, violations))
+                result = _contract_error_result(candidate, violations)
             else:
-                results.append(await self._execute_one(suite.function_path, candidate))
+                result = await self._execute_one(suite.function_path, candidate)
+            if isinstance(candidate, PathGuidedTestAction):
+                result.path_prediction = (
+                    PathGuidance.score(candidate, result.trace_summary)
+                    if result.trace_summary is not None
+                    else PathGuidance.pending(candidate)
+                )
+            results.append(result)
 
         summary = merge_batch_results(suite, results, cfg.min_suite_size)
         summary.record_redundancy(suite)
@@ -149,11 +166,89 @@ class ExecuteTestcaseBatchTool(BaseTool):
                 execute_log=str(exc),
                 elapsed_ms=(time.monotonic() - started) * 1000,
             )
-        return _result_from_execute_result(
+        result = _result_from_execute_result(
             raw,
             test_body=candidate.test_body,
             elapsed_ms=(time.monotonic() - started) * 1000,
         )
+        if result.status == TestStatus.COMPILE_ERROR.value:
+            # One deterministic retry for GCC's fully qualified C++ type
+            # suggestion. Avoid heuristically rewriting any other source.
+            corrected = _qualify_suggested_cpp_type(
+                candidate.test_body, result.execute_log
+            )
+            if corrected != candidate.test_body and not any(
+                violation.severity == "ERROR"
+                for violation in self._validator.validate(corrected)
+            ):
+                try:
+                    repaired_raw = await asyncio.to_thread(
+                        self._executor.execute,
+                        function_path,
+                        corrected,
+                        candidate.test_name,
+                    )
+                except AkaUTError:
+                    return result
+                repaired = _result_from_execute_result(
+                    repaired_raw,
+                    test_body=corrected,
+                    elapsed_ms=(time.monotonic() - started) * 1000,
+                )
+                repaired.execute_log = (
+                    "AUTO_REPAIR_NAMESPACE_QUALIFICATION: "
+                    "compiler-suggested type namespace applied; "
+                    "test body preserved in corrected form.\n"
+                    + (repaired.execute_log or "")
+                )
+                return repaired
+        return result
+
+
+def _qualify_suggested_cpp_type(body: str, compile_log: str) -> str:
+    """Only fix declarations where GCC suggests the same fully qualified type.
+
+    Example: String value; and GCC suggests jsonxx::String.
+    Do not rewrite function calls, comments, string literals, or guess types
+    without a concrete compiler diagnostic.
+    """
+    diagnostic = re.compile(
+        r"error:\s*'([A-Za-z_]\w*)' was not declared in this scope;"
+        r"\s*did you mean '((?:[A-Za-z_]\w*::)+[A-Za-z_]\w*)'\?"
+    )
+    from tree_sitter import Parser
+    from covxplore.driver.validator import _CPP_LANGUAGE
+
+    replacements = {
+        unqualified: qualified
+        for unqualified, qualified in diagnostic.findall(compile_log)
+        if qualified.split("::")[-1] == unqualified
+    }
+    if not replacements:
+        return body
+
+    source = body.encode("utf-8")
+    root = Parser(_CPP_LANGUAGE).parse(source).root_node
+    edits: list[tuple[int, int, bytes]] = []
+
+    def visit(node) -> None:
+        if (
+            node.type == "type_identifier"
+            and node.parent is not None
+            and node.parent.type == "declaration"
+        ):
+            name = source[node.start_byte:node.end_byte].decode("utf-8")
+            if name in replacements:
+                edits.append(
+                    (node.start_byte, node.end_byte, replacements[name].encode("utf-8"))
+                )
+        for child in node.children:
+            visit(child)
+
+    visit(root)
+    for start, end, replacement in sorted(edits, reverse=True):
+        source = source[:start] + replacement + source[end:]
+    return source.decode("utf-8")
 
 
 def _raise_if_hard_stop(suite: TestSuite, cfg: object) -> None:
@@ -232,20 +327,11 @@ def _format_batch_summary(suite: TestSuite, summary) -> str:
     if failed_logs:
         lines.extend(["", "Failed execution logs:", *failed_logs])
 
-    metrics = suite.coverage.metrics(suite.tests)
-    lines.append(
-        f"Suite best: Stmt {metrics.statement_pct * 100:.0f}% | "
-        f"Branch {metrics.branch_pct * 100:.0f}% | "
-        f"batch={suite.batch_count} | redundancy={suite.redundancy_rate * 100:.0f}%"
-    )
-    lines.extend(
-        [
-            "",
-            GapAnalyzer().analyze(
-                suite.coverage.gap_input(suite.tests, suite.batch_count)
-            ).text,
-        ]
-    )
+    # The prompt builder already includes current coverage guidance.
+    # Repeating it in execution feedback consumes tokens and biases treatments.
+    mismatches = PathGuidance.mismatch_feedback(summary.accepted)
+    if mismatches:
+        lines.extend(["", mismatches])
     return "\n".join(lines)
 
 
@@ -264,10 +350,21 @@ def _result_from_execute_result(
     test_body: str,
     elapsed_ms: float,
 ) -> TestResult:
+    status = raw.status
+    # AkaUT currently reports some compiler/linker failures simply as FAILED.
+    # Identify unambiguous toolchain diagnostics rather than counting them as
+    # executable tests with zero coverage.
+    if status in {TestStatus.FAILED.value, TestStatus.UNKNOWN.value} and re.search(
+        r"(?i)(?:fatal error:|undefined reference to|multiple definition of|"
+        r"ld(?:\.exe)?: .*error:|ld returned \d+ exit status|"
+        r"collect2(?:\.exe)?: error:)",
+        raw.execute_log or "",
+    ):
+        status = TestStatus.COMPILE_ERROR.value
     return TestResult(
         test_name=raw.test_name,
         test_body=test_body,
-        status=raw.status,
+        status=status,
         execute_log=raw.execute_log,
         elapsed_ms=elapsed_ms,
         statement_coverage=CoverageDetail(

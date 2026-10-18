@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     local_api_key: str = ""
     local_base_url: str = "http://localhost:8000/v1"
     local_model: str = "local-model"
+    # Gateways differ in their support for strict JSON Schema.
+    local_native_structured_output: bool = False
+    # Default to plain C++ test_body when JSON Schema already handles quoting.
+    # Legacy encoded placeholders are opt-in only.
+    local_encode_test_bodies: bool = False
 
     # Generation loop
     context_version: str = "v1"

@@ -69,6 +69,8 @@ def run_generation() -> None:
     out_path = out_dir / f"gen_{exp_cfg.run_id}.json"
     out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\nSummary written to: {out_path}")
+    if result.stop_reason in {"error", "guardrail_incomplete"}:
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +101,8 @@ def run_ablation() -> None:
         repeat=args.repeat,
     )
     runner.export_results(results, Path(args.out))
+    if any(result.stop_reason in {"error", "guardrail_incomplete"} for result in results):
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------

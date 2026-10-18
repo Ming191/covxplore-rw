@@ -3,12 +3,36 @@ from __future__ import annotations
 import csv
 import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
 
 from covxplore.ablation import AblationRunner
 from covxplore.experiment import flat_row
+
+# Stop reasons that mark a run as failed while still producing a usable row.
+_FAILED_STOP_REASONS = frozenset({"error", "guardrail_incomplete"})
+
+
+@dataclass
+class FunctionRunResult:
+    """Compact, picklable outcome of one worker (one function's ablation matrix).
+
+    ``rows`` always contains every flat row produced for the function, including
+    rows for runs that stopped in error, so the parent process can persist a
+    complete ``pipeline_summary.csv`` before surfacing failures. ``failures``
+    lists a human-readable identifier per failed run; ``failed`` is True when it
+    is non-empty.
+    """
+
+    function_path: str
+    rows: list[dict] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.failures)
 
 
 def parse_function_paths(paths_file: Path) -> list[str]:
@@ -86,6 +110,7 @@ class ParallelPipeline:
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
         all_rows: list[dict] = []
+        failures: list[str] = []
 
         with ProcessPoolExecutor(max_workers=self.max_workers) as executor:
             future_to_path = {
@@ -101,15 +126,33 @@ class ParallelPipeline:
             for future in as_completed(future_to_path):
                 fp = future_to_path[future]
                 try:
-                    rows = future.result()
-                    all_rows.extend(rows)
-                    self._console.print(f"[green][done][/] {fp}")
+                    result = _coerce_worker_result(future.result())
                 except Exception as exc:
+                    failures.append(f"{fp}: {exc}")
                     self._console.print(f"[red][error][/] {fp}: {exc}")
+                    continue
+                # Keep every row (success and failure) so the combined summary
+                # is complete even when some runs fail.
+                all_rows.extend(result.rows)
+                if result.failed:
+                    failures.extend(f"{fp}: {failure}" for failure in result.failures)
+                    self._console.print(
+                        f"[red][error][/] {fp}: {'; '.join(result.failures)}"
+                    )
+                else:
+                    self._console.print(f"[green][done][/] {fp}")
 
+        # Always persist detailed artifacts + the combined summary before
+        # reporting the failure, so a non-zero exit never discards results.
         summary_path = _write_pipeline_summary_rows(all_rows, self.out_dir)
         self._console.rule(f"[bold green]Pipeline complete[/]")
         self._console.print(f"Combined summary: {summary_path}")
+
+        if failures:
+            raise RuntimeError(
+                f"Pipeline failed for {len(failures)} run(s); "
+                f"partial results written to {summary_path}. Failures: {failures}"
+            )
         return summary_path
 
     @staticmethod
@@ -119,8 +162,13 @@ class ParallelPipeline:
         out_dir: str,
         variants: list[str] | None,
         repeat: int | None,
-    ) -> list[dict]:
-        """Process worker: run ablation for one function and return flat rows."""
+    ) -> FunctionRunResult:
+        """Process worker: run ablation for one function and return its rows.
+
+        Failures are reported through :class:`FunctionRunResult` rather than
+        raised, so the parent can still write every successful row to the
+        combined summary before surfacing the error.
+        """
         out_root = Path(out_dir)
         func_name = _safe_name(function_path)
         func_out = out_root / func_name
@@ -135,11 +183,29 @@ class ParallelPipeline:
         runner.export_results(results, func_out, prefix=func_name)
 
         rows: list[dict] = []
+        failures: list[str] = []
         for r in results:
             row = flat_row(r)
             row["function_name"] = _safe_name(r.config.function_path)
             rows.append(row)
-        return rows
+            if r.stop_reason in _FAILED_STOP_REASONS:
+                failures.append(f"{r.config.run_id}: {r.error_message or r.stop_reason}")
+        return FunctionRunResult(
+            function_path=function_path, rows=rows, failures=failures
+        )
+
+
+def _coerce_worker_result(value: object) -> FunctionRunResult:
+    """Normalise a worker return value.
+
+    Accepts a :class:`FunctionRunResult`, and tolerates a legacy ``list[dict]``
+    of rows from a monkeypatched ``_run_one`` (treated as an all-success run).
+    """
+    if isinstance(value, FunctionRunResult):
+        return value
+    if isinstance(value, list):
+        return FunctionRunResult(function_path="", rows=value)
+    raise TypeError(f"Unexpected worker result type: {type(value)!r}")
 
 
 def _write_pipeline_summary_rows(

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import subprocess
 import time
 import uuid
+from pathlib import Path
 from dataclasses import asdict, dataclass, field
 
 from rich.console import Console
@@ -34,6 +37,10 @@ class ExperimentMetadata:
     prompt_version: str
     context_version: str
     max_batches: int
+    repository_revision: str | None = None
+    repository_dirty: bool | None = None
+    prompt_catalog_sha256: str | None = None
+    akaut_base_url: str = ""
 
     @classmethod
     def capture(
@@ -44,6 +51,12 @@ class ExperimentMetadata:
         s = settings or get_settings()
         provider = s.llm_provider.strip().lower()
         model_id = s.local_model if provider == "local" else s.deepseek_model
+        revision, dirty = _repo_fingerprint()
+        prompt_path = Path(__file__).with_name("prompts") / "prompts.yaml"
+        try:
+            prompt_hash = hashlib.sha256(prompt_path.read_bytes()).hexdigest()
+        except OSError:
+            prompt_hash = None
         return cls(
             reasoning_technique=config.prompt_variant,
             provider_thinking=s.llm_thinking,
@@ -55,7 +68,27 @@ class ExperimentMetadata:
             prompt_version=s.prompt_version,
             context_version=config.context_version,
             max_batches=config.max_batches,
+            repository_revision=revision,
+            repository_dirty=dirty,
+            prompt_catalog_sha256=prompt_hash,
+            akaut_base_url=s.akaut_base_url,
         )
+
+
+def _repo_fingerprint() -> tuple[str | None, bool | None]:
+    root = Path(__file__).resolve().parents[2]
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=3,
+        ).stdout.strip()
+        changes = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            capture_output=True, text=True, check=True, timeout=3,
+        ).stdout
+        return head or None, bool(changes.strip())
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None, None
 
 
 @dataclass
@@ -78,11 +111,12 @@ class GenerationConfig:
     def __post_init__(self):
         if self.context_version not in {"v1", "v2"}:
             raise ValueError("context_version must be 'v1' or 'v2'")
-        if self.prompt_variant not in VARIANTS:
-            raise ValueError(
-                f"Unknown reasoning technique {self.prompt_variant!r}. "
-                f"Available: {', '.join(VARIANTS)}"
-            )
+        from covxplore.prompts.registry import get_variant
+
+        try:
+            self.prompt_variant = get_variant(self.prompt_variant).value
+        except KeyError as exc:
+            raise ValueError(str(exc)) from exc
         for field_name in ("max_batches", "redundant_streak_limit", "fail_streak_limit"):
             if getattr(self, field_name) <= 0:
                 raise ValueError(f"{field_name} must be > 0")
