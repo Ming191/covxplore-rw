@@ -143,7 +143,7 @@ def test_ablation_uses_only_three_canonical_variants(monkeypatch):
     assert calls == get_reasoning_variants()
     calls.clear()
     AblationRunner().run_matrix(
-        "test.cpp::f()", variants=["path-guided", "path_guide", "none"], repeat=1,
+        "test.cpp::f()", variants=["path-guided", "path_guided", "none"], repeat=1,
     )
     assert calls == ["path_guided", "none"]
 

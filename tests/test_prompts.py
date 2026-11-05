@@ -7,14 +7,13 @@ from covxplore.prompts.registry import VARIANTS, get_reasoning_variants, get_var
 from covxplore.types import TestSuite
 
 
-def test_registry_defaults_exclude_unimplemented_mi_steered():
-    # Only implemented treatments are used as experiment defaults.
+def test_registry_variants():
+    import pytest
+
     assert get_reasoning_variants() == ["none", "cot", "path_guided"]
-    # Every reasoning technique remains a resolvable name for compatibility.
     assert set(VARIANTS) == {technique.value for technique in ReasoningTechnique}
-    # MI_STEERED is still a valid enum value but is not a default.
-    assert ReasoningTechnique.MI_STEERED.value == "mi_steered"
-    assert "mi_steered" not in get_reasoning_variants()
+    with pytest.raises(KeyError):
+        get_variant("mi_steered")
 
 
 def test_reasoning_variants_share_the_same_non_reasoning_prompt():

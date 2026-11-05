@@ -16,12 +16,15 @@ uv build
 # One function and one reasoning treatment
 uv run covxplore-gen --path "<absolute-function-node-path>" --variant none --out results
 
-# All five reasoning treatments for one function
+# All three reasoning treatments (none, cot, path_guided) for one function
 uv run covxplore-ablate --path "<absolute-function-node-path>" --repeat 3 --out results
 
 # Many functions listed one per line
 uv run covxplore-pipeline --paths-file functions.txt --workers 3 --repeat 3 --out results
 ```
+
+For complete system architecture and data flows, see [ARCHITECTURE.md](ARCHITECTURE.md).  
+For agent operational guidelines, invariants, and troubleshooting, see [AGENTS.md](AGENTS.md).
 
 No dedicated lint, format, or type-check tool is configured.
 

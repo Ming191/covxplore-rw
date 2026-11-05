@@ -176,22 +176,6 @@ class ChainOfThoughtStrategy(ReasoningStrategy):
         )
 
 
-class MISteeredStrategy(ReasoningStrategy):
-    """Disabled placeholder for the unfinished mi_steered (MI steering) variant.
-
-    The MI steering treatment is not implemented and is excluded from the
-    default experiment matrix. This class is retained only so that
-    ReasoningTechnique.MI_STEERED stays a valid enum value; it is intentionally
-    not registered in ``_STRATEGIES``, so ``get_reasoning_strategy`` rejects the
-    technique before any LLM call.
-    """
-
-    def generate_batch(self, reasoning_input: ReasoningInput) -> GenerateTestBatchAction:
-        raise NotImplementedError(
-            "mi_steered is not implemented; the treatment is disabled."
-        )
-
-
 class PathGuidedStrategy(ReasoningStrategy):
     """Use AkaUT CFG-derived execution paths as fixed test-generation targets."""
 
