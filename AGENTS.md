@@ -8,6 +8,10 @@ This document serves as the operational handbook for AI agents (Claude, DeepSeek
 
 The workspace `E:\Workspace` contains two interconnected systems:
 1. **`akautauto/` (Java)**: The backend desktop and REST agent server for AkaUT. Compiles, runs C/C++ harnesses, instruments coverage with GCC/Clang, and provides AST/CFG services.
+   - `com.dse.api`: REST endpoints on port 8080 (`/api/search`, `/api/context`, `/api/context-v2`, `/api/node/source`, `/api/node/conditions`, `/api/testcase/execute`).
+   - `com.dse.parser`: Eclipse CDT-based AST parser (`ProjectNode`, `SourcecodeFileNode`, `ClassNode`, `EnumNode`, `FunctionNode`).
+   - `com.dse.testcase_execution`: Wraps `test_body` into `void test_harness() { ... }`, compiles with gcov, runs binary, extracts traces.
+   - `com.dse.cfg`: Constructs Control Flow Graphs and execution path sequences.
 2. **`covxplore-rw/` (Python 3.10+)**: The LLM-driven test generation and ablation experiment framework.
 3. **`thucnghiem/` (C/C++ Subjects)**: Real-world benchmark libraries evaluated by AkaUT (e.g., `allhjson`, `alljson`, `allxml`, `tinyxml2`).
 
@@ -90,13 +94,24 @@ When modifying `covxplore`, adhere to the following rules:
    - Redundancy streak tracking must not be bypassed; it is the primary safeguard against infinite loops on saturated functions.
 
 4. **Structured JSON Output Constraints**:
-   - Test bodies inside JSON must be valid strings. Raw C++ string literals (`R"AKA(...)AKA"`) inside JSON strings are invalid JSON and cause parser crashes.
-   - [`_decode_test_body`](file:///e:/Workspace/covxplore-rw/src/covxplore/reasoning/schemas.py#L14) handles unescaping placeholders (`__DQ__`, `__BS__`, `__RAW_BEGIN__`) when encoded test bodies are used.
+   - Generation results are validated by [`reasoning/schemas.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/reasoning/schemas.py): `GeneratedTestAction`, `ChainOfThoughtResult`, `PathGuidedGeneratedAction`, `PathGuidedPlanningResult`.
+   - The LLM returns `test_body_lines` as a JSON array of raw C++ source lines; the strategy joins them with `\n` into a single `test_body` string before schema validation and execution.
+   - Never put raw C++ string literals (`R"(...)")`) inside a single JSON string value — line arrays keep quotes and backslashes unescaped by construction.
+   - `_json_object` strips markdown fences and isolates the JSON object; a fenced payload can never bypass pydantic validation.
 
 5. **AkaUT Harness Structure**:
    - AkaUT wraps `test_body` inside a void function: `void test_harness() { <test_body> }`.
    - Never declare nested functions in `test_body` (invalid in C++). Use non-capturing lambdas if a local callback is required.
    - Do not use assertions (`assert(...)`, `EXPECT_TRUE`, etc.) or return values; the harness measures branch traversal, not boolean assertions.
+
+6. **AkaUT `enum class` Context**:
+   - AkaUT's `ContextExtractor.java` keeps the fully qualified name and states the storage class inside `### START OF AN ENUMERATION ###`:
+     `Name (use this full qualified name to access enum): ::Foo`
+     `Declaration: enum class (scoped)` (or `Declaration: enum (unscoped)`)
+     `Access: ...` describing `Foo::BAR` qualification and `static_cast<int>(...)`.
+   - `FunctionContextV2Service.java` returns `kind: "enum_class"` for scoped enums and `kind: "enum"` for unscoped ones.
+   - Enumerators of scoped enums must always be written fully qualified (`Foo::BAR`); implicit integer conversion is not allowed.
+   - If GCC still fails with `'BAR' was not declared in this scope` or `cannot convert 'int' to 'Foo'`, the declaration is a scoped enum whose context block was dropped — qualify via `Foo::BAR`.
 
 ---
 
@@ -132,4 +147,3 @@ When modifying `covxplore`, adhere to the following rules:
 ### Issue: "Tree-sitter parse error / C++ syntax malformed"
 - **Cause**: The LLM emitted truncated C++, unescaped quotes, or enclosed the body in markdown fences (` ```cpp `).
 - **Fix**: Check prompt instructions in `prompts.yaml`. The validator immediately drops these candidates with severity `ERROR` to avoid wasting compilation cycles on the server.
-
