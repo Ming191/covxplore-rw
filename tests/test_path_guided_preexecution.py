@@ -12,6 +12,16 @@ def _candidate(name, path):
     )
 
 
+def test_prunes_unknown_node_ids_before_execution():
+    valid = _candidate("valid", [(6, "FALSE")])
+    invalid = _candidate("invalid", [(4, "TRUE")])
+
+    result = PathGuidance.prune([valid, invalid], allowed_node_ids={6, 10})
+
+    assert result.kept == [valid]
+    assert result.rejected[0].diagnostic.startswith("UNKNOWN_NODE_ID: invalid")
+
+
 def test_prunes_duplicate_and_proper_prefix_before_execution():
     short = _candidate("short", [(6, "FALSE"), (55, "FALSE")])
     duplicate = _candidate("duplicate", [(6, "FALSE"), (55, "FALSE")])
@@ -96,6 +106,7 @@ def test_mismatch_feedback_includes_first_node_runtime_values():
     )
     result = type("Result", (), {})()
     result.test_name = "space_eof"
+    result.status = "PASSED"
     result.trace_summary = trace
     result.path_prediction = PathGuidance.score(candidate, trace)
 
@@ -116,6 +127,7 @@ def test_mismatch_feedback_is_limited_and_omits_full_matches():
         )
         value = type("Result", (), {})()
         value.test_name = name
+        value.status = "PASSED"
         value.trace_summary = trace
         value.path_prediction = PathGuidance.score(candidate, trace)
         return value
@@ -204,6 +216,7 @@ def test_unseen_target_is_unverified_and_feedback_makes_it_explicit():
     result.test_name = "unseen"
     result.path_prediction = prediction
     result.trace_summary = trace
+    result.status = "PASSED"
     feedback = PathGuidance.mismatch_feedback([result])
     assert "full_match=unknown" in feedback
     assert "nodeId=45 expected=FALSE, observed=NOT_OBSERVED" in feedback
@@ -223,6 +236,7 @@ def test_contradictory_branch_is_not_hidden_by_later_loop_events():
     result.test_name = "contradiction"
     result.path_prediction = prediction
     result.trace_summary = trace
+    result.status = "PASSED"
     feedback = PathGuidance.mismatch_feedback([result])
     assert "observed=TRUE" in feedback
     assert 'runtime: ch="x"' in feedback

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 
 from covxplore.agents.schemas import GenerateTestAction, PathGuidedTestAction
+from covxplore.status import TestStatus, normalize_test_status
 from covxplore.types import (
     PathPrediction,
     RuntimeValue,
@@ -29,7 +30,11 @@ class PathPruneResult:
 
 class PathGuidance:
     @staticmethod
-    def prune(candidates: list[GenerateTestAction]) -> PathPruneResult:
+    def prune(
+        candidates: list[GenerateTestAction],
+        *,
+        allowed_node_ids: set[int] | None = None,
+    ) -> PathPruneResult:
         path_candidates = [
             candidate for candidate in candidates if isinstance(candidate, PathGuidedTestAction)
         ]
@@ -45,6 +50,23 @@ class PathGuidance:
                 kept.append(candidate)
                 continue
             path = PathGuidance._path(candidate)
+            if allowed_node_ids is not None:
+                unknown = sorted(
+                    {
+                        step.node_id
+                        for step in candidate.expected_path
+                        if step.node_id not in allowed_node_ids
+                    }
+                )
+                if unknown:
+                    rejected.append(
+                        PathRejection(
+                            candidate,
+                            f"UNKNOWN_NODE_ID: {candidate.path_id} nodes={unknown}",
+                        )
+                    )
+                    seen.add(path)
+                    continue
             if path in seen:
                 rejected.append(
                     PathRejection(candidate, f"DUPLICATE_EXPECTED_PATH: {candidate.path_id}")
@@ -136,8 +158,11 @@ class PathGuidance:
 
     @staticmethod
     def mismatch_feedback(results: list[TestResult], limit: int = 3) -> str:
+        """Path-outcome feedback only for executed tests with a usable trace."""
         lines = []
         for result in results:
+            if normalize_test_status(result.status) != TestStatus.PASSED:
+                continue
             prediction = result.path_prediction
             index = prediction.first_unsupported_index if prediction else None
             if prediction is None or prediction.full_path_match is True or index is None:
@@ -151,7 +176,8 @@ class PathGuidance:
                 f"- {result.test_name} [{prediction.path_id}]: "
                 f"support={prediction.branch_support_pct}%, full_match={match_status}; "
                 f"first_unsupported[{index}]: nodeId={expected.node_id} "
-                f"expected={expected.outcome}, observed={observed or 'NOT_OBSERVED'}"
+                f"expected={expected.outcome}, observed={observed or 'NOT_OBSERVED'}; "
+                f"keep path_id/expected_path and repair inputs so this node outcome matches."
             )
             if values:
                 line += "; runtime: " + ", ".join(

@@ -12,7 +12,6 @@ class OpenAICompatibleStructuredLLM:
     """Use native JSON Schema without CrewAI's provider-specific instructor bridge."""
 
     native_structured_output = False
-    encode_test_bodies = False
 
     def __init__(
         self,
@@ -24,10 +23,8 @@ class OpenAICompatibleStructuredLLM:
         temperature: float,
         max_tokens: int,
         native_structured_output: bool = False,
-        encode_test_bodies: bool = False,
     ) -> None:
         self.native_structured_output = native_structured_output
-        self.encode_test_bodies = encode_test_bodies
         self._model = model
         self._temperature = temperature
         self._max_tokens = max_tokens

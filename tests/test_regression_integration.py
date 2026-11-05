@@ -96,7 +96,7 @@ def test_path_metadata_survives_execution_and_scores_trace():
     assert "Accepted: p1(PASSED" in feedback
 
 
-def test_path_prefix_is_not_pruned_before_execution():
+def test_path_prefix_is_pruned_before_execution():
     run = RunContext()
     suite = run.reset_suite("fake.cpp::f()", "run")
     executor = _Executor()
@@ -105,8 +105,10 @@ def test_path_prefix_is_not_pruned_before_execution():
         _candidate("short", [(3, "TRUE")]),
         _candidate("long", [(3, "TRUE"), (6, "FALSE")]),
     ])
-    assert len(executor.calls) == 2
-    assert {call[2] for call in executor.calls} == {"short", "long"}
+    # A proper prefix of a longer expected path adds no distinct trajectory,
+    # so only the longest path is executed.
+    assert len(executor.calls) == 1
+    assert {call[2] for call in executor.calls} == {"long"}
 
 
 def test_cli_returns_error_exit_status_but_still_exports_failure(monkeypatch, tmp_path):

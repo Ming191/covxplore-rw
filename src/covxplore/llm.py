@@ -72,7 +72,6 @@ class LocalProvider(LLMProvider):
             temperature=settings.llm_temperature,
             max_tokens=settings.max_tokens,
             native_structured_output=settings.local_native_structured_output,
-            encode_test_bodies=settings.local_encode_test_bodies,
         )
 
     def resolve(self, settings: Any, model: str | None = None) -> LLMConfig:
