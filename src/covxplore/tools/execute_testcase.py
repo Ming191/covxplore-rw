@@ -1,23 +1,19 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping
 
-from crewai.tools import BaseTool
-from pydantic import BaseModel, PrivateAttr, ValidationError
+from pydantic import ValidationError
 
 from covxplore.agents.schemas import GenerateTestAction, GenerateTestBatchAction, PathGuidedTestAction
 from covxplore.api_client import AkaUTError, ExecuteResult
-from covxplore.config import get_settings
-from covxplore.driver import AkaUTExecutor, DriverContractValidator, TestCaseExecutor
+from covxplore.driver import DriverContractValidator, TestCaseExecutor
 from covxplore.driver.contract import ContractViolation
 from covxplore.generation.batch import merge_batch_results
 from covxplore.generation.path_guidance import PathGuidance, PathRejection
-from covxplore.generation.stop_reasons import StopPolicy
 from covxplore.status import TestStatus, is_hard_fail, normalize_test_status
 from covxplore.types import (
     CoverageDetail,
@@ -31,180 +27,108 @@ from covxplore.types import (
 logger = logging.getLogger(__name__)
 
 
-class HardStop(BaseException):
-    """Terminate the generation loop after a deterministic stop condition."""
-
-    def __init__(self, reason: str, message: str = "") -> None:
-        super().__init__(message or reason)
-        self.reason = reason
+@dataclass(frozen=True)
+class BatchOutcome:
+    feedback: str
+    merged: bool
 
 
-@dataclass
-class RunContext:
-    """Own test suites by explicit generation run ID."""
-
-    _suites: dict[str, TestSuite] = field(default_factory=dict)
-    _active_run_id: str | None = None
-
-    def get_suite(self, run_id: str) -> TestSuite | None:
-        return self._suites.get(run_id)
-
-    def active_suite(self) -> TestSuite | None:
-        if self._active_run_id is None:
-            return None
-        return self._suites.get(self._active_run_id)
-
-    def reset_suite(self, function_path: str, run_id: str) -> TestSuite:
-        suite = TestSuite(function_path=function_path)
-        self._suites[run_id] = suite
-        self._active_run_id = run_id
-        return suite
-
-    def cleanup_suite(self, run_id: str) -> None:
-        self._suites.pop(run_id, None)
-        if self._active_run_id == run_id:
-            self._active_run_id = None
-
-
-class ExecuteTestcaseBatchTool(BaseTool):
-    """Validate, optionally prune path-guided candidates, execute, and merge one batch."""
-
-    name: str = "execute_testcase_batch"
-    description: str = (
-        "Compile and execute one to four C++ test driver bodies for the active target function. "
-        "Path-guided candidates are pruned for duplicate/prefix expected paths, then scored against "
-        "execution traces. Returns accepted tests, redundant rejections, path prune/mismatch feedback, "
-        "suite coverage, and remaining gap guidance."
-    )
-    args_schema: type[BaseModel] = GenerateTestBatchAction
-
-    _run_context: RunContext = PrivateAttr(default_factory=RunContext)
-    _executor: TestCaseExecutor = PrivateAttr(default_factory=AkaUTExecutor)
-    _validator: DriverContractValidator = PrivateAttr(default_factory=DriverContractValidator)
-
-    def __init__(
-        self,
-        run_context: RunContext | None = None,
-        executor: TestCaseExecutor | None = None,
-        validator: DriverContractValidator | None = None,
-        **data,
-    ):
-        super().__init__(**data)
-        if run_context is not None:
-            object.__setattr__(self, "_run_context", run_context)
-        if executor is not None:
-            object.__setattr__(self, "_executor", executor)
-        if validator is not None:
-            object.__setattr__(self, "_validator", validator)
-
-    async def _arun(self, candidates: list[dict] | list[GenerateTestAction]) -> str:
-        cfg = get_settings()
-        suite = self._run_context.active_suite()
-        if suite is None:
-            return (
-                "[ACTION_ERROR] execute_testcase_batch could not resolve target function path. "
-                "Start a generation run before executing tests."
-            )
-
-        try:
-            batch = GenerateTestBatchAction.model_validate({"candidates": candidates})
-        except ValidationError as exc:
-            return "[ACTION_ERROR] Invalid execute_testcase_batch action:\n" + "\n".join(
+def execute_batch(
+    suite: TestSuite,
+    candidates: list[dict] | list[GenerateTestAction],
+    *,
+    executor: TestCaseExecutor,
+    min_suite_size: int,
+) -> BatchOutcome:
+    """Validate, prune, execute, and merge one batch."""
+    try:
+        batch = GenerateTestBatchAction.model_validate({"candidates": candidates})
+    except ValidationError as exc:
+        return BatchOutcome(
+            "[ACTION_ERROR] Invalid execute_testcase_batch action:\n" + "\n".join(
                 f"- {_format_validation_error(error)}" for error in exc.errors()
-            )
-
-        prune_result = PathGuidance.prune(list(batch.candidates))
-        results: list[TestResult] = []
-        for candidate in prune_result.kept:
-            violations = self._validator.validate(candidate.test_body)
-            if any(violation.severity == "ERROR" for violation in violations):
-                result = _contract_error_result(candidate, violations)
-            else:
-                result = await self._execute_one(suite.function_path, candidate)
-            if isinstance(candidate, PathGuidedTestAction):
-                result.path_prediction = (
-                    PathGuidance.score(candidate, result.trace_summary)
-                    if result.trace_summary is not None
-                    else PathGuidance.pending(candidate)
-                )
-            results.append(result)
-
-        if not results and prune_result.rejected:
-            suite.record_batch(False)
-            return _format_batch_summary(suite, None, prune_result.rejected, [])
-
-        summary = merge_batch_results(suite, results, cfg.min_suite_size)
-        summary.record_redundancy(suite)
-        suite.record_batch(bool(results) and all(is_hard_fail(result.status) for result in results))
-        _raise_if_hard_stop(suite, cfg)
-        return _format_batch_summary(
-            suite,
-            summary,
-            prune_result.rejected,
-            results,
+            ),
+            merged=False,
         )
 
-    def _run(self, candidates: list[dict] | list[GenerateTestAction]) -> str:
-        return asyncio.run(self._arun(candidates))
+    validator = DriverContractValidator()
+    prune_result = PathGuidance.prune(list(batch.candidates))
+    results: list[TestResult] = []
+    for candidate in prune_result.kept:
+        violations = validator.validate(candidate.test_body)
+        if any(violation.severity == "ERROR" for violation in violations):
+            result = _contract_error_result(candidate, violations)
+        else:
+            result = _execute_one(suite.function_path, candidate, executor, validator)
+        if isinstance(candidate, PathGuidedTestAction):
+            result.path_prediction = (
+                PathGuidance.score(candidate, result.trace_summary)
+                if result.trace_summary is not None
+                else PathGuidance.pending(candidate)
+            )
+        results.append(result)
 
-    async def _execute_one(self, function_path: str, candidate: GenerateTestAction) -> TestResult:
-        started = time.monotonic()
-        try:
-            raw = await asyncio.to_thread(
-                self._executor.execute,
-                function_path,
-                candidate.test_body,
-                candidate.test_name,
-            )
-        except AkaUTError as exc:
-            return TestResult(
-                test_name=candidate.test_name or "unknown",
-                test_body=candidate.test_body,
-                status=(
-                    TestStatus.COMPILE_ERROR.value
-                    if _is_compile_or_test_body_error(exc)
-                    else TestStatus.UNKNOWN.value
-                ),
-                execute_log=str(exc),
-                elapsed_ms=(time.monotonic() - started) * 1000,
-            )
-        result = _result_from_execute_result(
-            raw,
+    if not results and prune_result.rejected:
+        suite.record_batch(False)
+        return BatchOutcome(_format_batch_summary(suite, None, prune_result.rejected, []), False)
+
+    summary = merge_batch_results(suite, results, min_suite_size)
+    summary.record_redundancy(suite)
+    suite.record_batch(bool(results) and all(is_hard_fail(result.status) for result in results))
+    return BatchOutcome(_format_batch_summary(suite, summary, prune_result.rejected, results), True)
+
+
+def _execute_one(
+    function_path: str,
+    candidate: GenerateTestAction,
+    executor: TestCaseExecutor,
+    validator: DriverContractValidator,
+) -> TestResult:
+    started = time.monotonic()
+    try:
+        raw = executor.execute(function_path, candidate.test_body, candidate.test_name)
+    except AkaUTError as exc:
+        return TestResult(
+            test_name=candidate.test_name or "unknown",
             test_body=candidate.test_body,
+            status=(
+                TestStatus.COMPILE_ERROR.value
+                if _is_compile_or_test_body_error(exc)
+                else TestStatus.UNKNOWN.value
+            ),
+            execute_log=str(exc),
             elapsed_ms=(time.monotonic() - started) * 1000,
         )
-        if result.status == TestStatus.COMPILE_ERROR.value:
-            # One deterministic retry for GCC's fully qualified C++ type
-            # suggestion. Avoid heuristically rewriting any other source.
-            corrected = _qualify_suggested_cpp_type(
-                candidate.test_body, result.execute_log
-            )
-            if corrected != candidate.test_body and not any(
-                violation.severity == "ERROR"
-                for violation in self._validator.validate(corrected)
-            ):
-                try:
-                    repaired_raw = await asyncio.to_thread(
-                        self._executor.execute,
-                        function_path,
-                        corrected,
-                        candidate.test_name,
-                    )
-                except AkaUTError:
-                    return result
-                repaired = _result_from_execute_result(
-                    repaired_raw,
-                    test_body=corrected,
-                    elapsed_ms=(time.monotonic() - started) * 1000,
-                )
-                repaired.execute_log = (
-                    "AUTO_REPAIR_NAMESPACE_QUALIFICATION: "
-                    "compiler-suggested type namespace applied; "
-                    "test body preserved in corrected form.\n"
-                    + (repaired.execute_log or "")
-                )
-                return repaired
+    result = _result_from_execute_result(
+        raw,
+        test_body=candidate.test_body,
+        elapsed_ms=(time.monotonic() - started) * 1000,
+    )
+    if result.status != TestStatus.COMPILE_ERROR.value:
         return result
+
+    # One retry, only for a concrete compiler suggestion.
+    corrected = _qualify_suggested_cpp_type(candidate.test_body, result.execute_log)
+    if corrected == candidate.test_body or any(
+        violation.severity == "ERROR" for violation in validator.validate(corrected)
+    ):
+        return result
+    try:
+        repaired_raw = executor.execute(function_path, corrected, candidate.test_name)
+    except AkaUTError:
+        return result
+    repaired = _result_from_execute_result(
+        repaired_raw,
+        test_body=corrected,
+        elapsed_ms=(time.monotonic() - started) * 1000,
+    )
+    repaired.execute_log = (
+        "AUTO_REPAIR_NAMESPACE_QUALIFICATION: "
+        "compiler-suggested type namespace applied; "
+        "test body preserved in corrected form.\n"
+        + (repaired.execute_log or "")
+    )
+    return repaired
 
 
 def _qualify_suggested_cpp_type(body: str, compile_log: str) -> str:
@@ -251,13 +175,6 @@ def _qualify_suggested_cpp_type(body: str, compile_log: str) -> str:
     for start, end, replacement in sorted(edits, reverse=True):
         source = source[:start] + replacement + source[end:]
     return source.decode("utf-8")
-
-
-def _raise_if_hard_stop(suite: TestSuite, cfg: object) -> None:
-    policy = StopPolicy.from_config(cfg)
-    reason = policy.hard_stop_reason(suite)
-    if reason is not None:
-        raise HardStop(reason, policy.hard_stop_message(reason))
 
 
 def _is_compile_or_test_body_error(exc: AkaUTError) -> bool:
@@ -352,9 +269,10 @@ def _format_batch_summary(
 
     # The prompt builder already includes current coverage guidance.
     # Repeating it in execution feedback consumes tokens and biases treatments.
-    mismatches = PathGuidance.mismatch_feedback(summary.accepted)
-    if mismatches:
-        lines.extend(["", mismatches])
+    if summary is not None:
+        mismatches = PathGuidance.mismatch_feedback(summary.accepted)
+        if mismatches:
+            lines.extend(["", mismatches])
     return "\n".join(lines)
 
 

@@ -6,11 +6,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TypeVar
 
-from crewai import LLM
+from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel
 
 from covxplore.agents.schemas import GenerateTestBatchAction, PathGuidedTestAction
 from covxplore.generation.path_guidance import PathGuidance
+from covxplore.generation.tokens import TokenTotals
 from covxplore.llm import build_llm
 from covxplore.prompts.catalog import catalog_text
 from covxplore.prompts.config import ReasoningTechnique
@@ -40,10 +41,11 @@ class ReasoningInput:
 class ReasoningStrategy(ABC):
     def __init__(
         self,
-        llm: LLM | None = None,
+        llm: BaseChatModel | None = None,
         context_tools: AkaUTContextTools | None = None,
     ):
-        self.llm = llm or build_llm()
+        self.llm = llm if llm is not None else build_llm()
+        self.usage = TokenTotals()
         self.reasoning_trace: list[dict[str, str]] = []
         self._context_agent = ContextAgent(self._json_call, context_tools)
 
@@ -64,15 +66,11 @@ class ReasoningStrategy(ABC):
         error = ""
         raw_response = ""
         for _ in range(2):
-            response = self.llm.call(
-                messages,
-                response_model=(
-                    schema if getattr(self.llm, "native_structured_output", False) else None
-                ),
-            )
-            if isinstance(response, schema):
-                return response
-            raw_response = str(response)
+            response = self.llm.invoke(messages)
+            usage = response.usage_metadata or {}
+            self.usage.prompt += usage.get("input_tokens", 0)
+            self.usage.completion += usage.get("output_tokens", 0)
+            raw_response = response.text
             try:
                 return schema.model_validate_json(_json_object(raw_response))
             except Exception as exc:
@@ -236,9 +234,11 @@ class PathGuidedStrategy(ReasoningStrategy):
 
     def _fallback_cot(self, reasoning_input: ReasoningInput) -> GenerateTestBatchAction:
         cot = ChainOfThoughtStrategy(self.llm)
-        batch = cot.generate_batch(reasoning_input)
-        self.reasoning_trace.extend(cot.reasoning_trace)
-        return batch
+        try:
+            return cot.generate_batch(reasoning_input)
+        finally:
+            self.usage.add(cot.usage)
+            self.reasoning_trace.extend(cot.reasoning_trace)
 
 
 
@@ -251,7 +251,7 @@ _STRATEGIES: dict[ReasoningTechnique, type[ReasoningStrategy]] = {
 
 def get_reasoning_strategy(
     technique: ReasoningTechnique,
-    llm: LLM | None = None,
+    llm: BaseChatModel | None = None,
     context_tools: AkaUTContextTools | None = None,
 ) -> ReasoningStrategy:
     return _STRATEGIES[technique](llm, context_tools)

@@ -1,29 +1,20 @@
 """OpenAI-compatible endpoints that ignore strict JSON Schema."""
 
+import json
+
+import httpx
 import pytest
+from langchain_core.messages import AIMessage
 
 from covxplore.config import Settings
-from covxplore.llm import LocalProvider
+from covxplore.llm import build_llm
 from covxplore.reasoning.strategies import DirectStrategy, ReasoningInput, _json_object
-from covxplore.structured_llm import OpenAICompatibleStructuredLLM
-
-
-def test_gateway_defaults_to_non_strict_json_schema():
-    config = Settings(_env_file=None, llm_provider="local", local_base_url="http://localhost:8000/v1")
-    client = LocalProvider().build(config)
-    try:
-        assert isinstance(client, OpenAICompatibleStructuredLLM)
-        assert client.native_structured_output is False
-    finally:
-        client._http.close()
 
 
 def test_fenced_candidate_object_is_validated_as_batch():
     class Gateway:
-        native_structured_output = False
-
-        def call(self, messages, response_model=None):
-            assert response_model is None
+        def invoke(self, messages, **kwargs):
+            assert "response_format" not in kwargs
             fenced = (
                 chr(96) * 3
                 + "json"
@@ -32,7 +23,7 @@ def test_fenced_candidate_object_is_validated_as_batch():
                 + chr(10)
                 + chr(96) * 3
             )
-            return fenced
+            return AIMessage(content=fenced)
 
     batch = DirectStrategy(Gateway()).generate_batch(
         ReasoningInput(system_prompt="system", task_prompt="task", disable_agentic_context=True)
@@ -83,13 +74,15 @@ def test_strategy_retries_after_malformed_json():
     valid = '{"candidates":[{"test_name":"ok","test_body_lines":["int x = 1;"]}]}'
 
     class Gateway:
-        native_structured_output = False
         calls = 0
 
-        def call(self, messages, response_model=None):
+        def invoke(self, messages, **kwargs):
             self.calls += 1
-            assert response_model is None
-            return "{bad json" if self.calls == 1 else valid
+            assert "response_format" not in kwargs
+            return AIMessage(
+                content="{bad json" if self.calls == 1 else valid,
+                usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            )
 
     gateway = Gateway()
     strategy = DirectStrategy(gateway)
@@ -97,6 +90,7 @@ def test_strategy_retries_after_malformed_json():
     result = strategy._json_call("test prompt", GeneratedTestBatchResult)
     assert gateway.calls == 2
     assert result.candidates[0].test_name == "ok"
+    assert (strategy.usage.prompt, strategy.usage.completion) == (20, 10)
 
 
 def test_non_json_gibberish_is_not_treated_as_valid_candidates():
@@ -104,47 +98,55 @@ def test_non_json_gibberish_is_not_treated_as_valid_candidates():
         _json_object("not a JSON object, just text")
 
 
-def test_native_json_schema_preserves_plain_cpp_lines():
-    from covxplore.reasoning.schemas import GeneratedTestBatchResult
-
-    class Gateway:
-        native_structured_output = True
-
-        def call(self, messages, response_model=None):
-            assert response_model is GeneratedTestBatchResult
-            return response_model.model_validate(
-                {
-                    "candidates": [
-                        {
-                            "test_name": "valid_identifier",
-                            "test_body_lines": [
-                                'std::stringstream input("key:");',
-                                "jsonxx::String v;",
-                                "jsonxx::parse_identifier(input,v);",
-                            ],
-                        }
-                    ]
-                }
-            )
-
-    batch = DirectStrategy(Gateway()).generate_batch(
-        ReasoningInput(system_prompt="system", task_prompt="task", disable_agentic_context=True)
+def test_local_gateway_uses_provider_defaults(monkeypatch):
+    settings = Settings(
+        _env_file=None, llm_provider="local", local_api_key="", local_base_url="http://local.test/v1",
     )
-    assert len(batch.candidates) == 1
-    body = batch.candidates[0].test_body
-    assert 'std::stringstream input("key:");' in body
-    assert body.count("\n") == 2
+    monkeypatch.setattr("covxplore.config._settings", settings)
+    llm = build_llm()
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert request.url.path == "/v1/chat/completions"
+        assert "Authorization" not in request.headers
+        assert not {"max_tokens", "max_completion_tokens", "thinking_budget", "response_format"} & body.keys()
+        content = json.dumps({"candidates": [{
+            "test_name": "valid_identifier",
+            "test_body_lines": ['std::stringstream input("key:");', "jsonxx::String v;"],
+        }]})
+        return httpx.Response(200, json={
+            "id": "chat-test", "object": "chat.completion", "created": 0, "model": "local-model",
+            "choices": [{"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(llm.root_client, "_client", http)
+        strategy = DirectStrategy(llm)
+        batch = strategy.generate_batch(ReasoningInput(system_prompt="system", task_prompt="task"))
+    assert (strategy.usage.prompt, strategy.usage.completion) == (10, 20)
+    assert batch.candidates[0].test_body == 'std::stringstream input("key:");\njsonxx::String v;'
 
 
-def test_local_provider_native_schema_is_opt_in():
-    config = Settings(
-        _env_file=None,
-        llm_provider="local",
-        local_base_url="http://127.0.0.1:18000/v1",
-        local_native_structured_output=True,
+def test_deepseek_uses_gateway_model_id_without_routing_prefix(monkeypatch):
+    settings = Settings(
+        _env_file=None, llm_provider="deepseek", deepseek_api_key="test-key",
+        deepseek_base_url="https://openrouter.ai/api/v1",
+        deepseek_model="openrouter/deepseek/deepseek-v4-pro",
     )
-    client = LocalProvider().build(config)
-    try:
-        assert client.native_structured_output is True
-    finally:
-        client._http.close()
+    monkeypatch.setattr("covxplore.config._settings", settings)
+    llm = build_llm()
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek/deepseek-v4-pro"
+        assert not {"max_tokens", "max_completion_tokens", "seed", "thinking"} & body.keys()
+        return httpx.Response(200, json={
+            "id": "chat-test", "object": "chat.completion", "created": 0,
+            "model": "deepseek/deepseek-v4-pro",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(llm.root_client, "_client", http)
+        assert llm.invoke("test").content == "ok"

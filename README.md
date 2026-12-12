@@ -1,6 +1,6 @@
 # Covxplore
 
-Covxplore generates C/C++ test drivers with one CrewAI agent and compares direct, Chain-of-Thought, and CFG path-guided treatments under fixed context, coverage-gap, execution-feedback, and batch infrastructure.
+Covxplore generates C/C++ test drivers with a LangGraph workflow. It compares direct, Chain-of-Thought, and CFG path-guided treatments under fixed context, coverage-gap, execution-feedback, and batch infrastructure.
 
 ## Installation
 

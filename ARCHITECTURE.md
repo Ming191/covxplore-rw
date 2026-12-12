@@ -148,8 +148,7 @@ Covxplore drives test synthesis iteratively using structural coverage gap feedba
 src/covxplore/
 ├── config.py             # Pydantic Settings (.env configuration)
 ├── api_client.py         # HTTP client communicating with AkaUT REST API
-├── structured_llm.py     # OpenAI-compatible LLM adapter with JSON schema repair
-├── llm.py                # LLM builder factory (supports deepseek & local OpenAI-compat)
+├── llm.py                # ChatDeepSeek and ChatOpenAI model configuration
 ├── main.py               # CLI entrypoints (covxplore-gen, covxplore-ablate, covxplore-pipeline)
 ├── generator.py          # High-level single-run generate() API and result serializer
 ├── ablation.py           # Ablation matrix runner (AblationRunner) across variants
@@ -160,7 +159,7 @@ src/covxplore/
 ├── driver/
 │   ├── contract.py       # ContractViolation data model
 │   ├── validator.py      # Tree-sitter C++ AST parser validating test body syntax & safety
-│   └── executor.py       # AkaUTExecutor with compiler namespace auto-retry logic
+│   └── executor.py       # Executes one validated driver through AkaUT
 │
 ├── coverage/
 │   ├── state.py          # CoverageState: cumulative statement & branch coverage tracker
@@ -182,18 +181,14 @@ src/covxplore/
 │   └── context_tools.py  # AkaUTContextTools exposed to ContextAgent (search_nodes, get_node_source)
 │
 ├── generation/
-│   ├── runner.py         # StrategyRunner & build_crew factory
-│   ├── runtime_session.py# GenerationRuntimeSession managing state persistence across batches
+│   ├── graph.py          # LangGraph nodes, per-run state, and routing
 │   ├── prompt_context.py # StaticPromptData caching and retrieval
 │   ├── stop_reasons.py   # StopReason definitions & terminal stop policy
 │   ├── tokens.py         # TokenLedger tracking prompt, completion, and total tokens
 │   └── path_guidance.py  # PathGuidance: LCS ordered trace matching and branch support scoring
 │
-├── flows/
-│   └── generation_flow.py# GenerationFlow (CrewAI Flow) managing the multi-batch loop
-│
 ├── tools/
-│   └── execute_testcase.py# ExecuteTestcaseBatchTool: validates, executes, and triggers HardStop
+│   └── execute_testcase.py# Validates, executes, and merges a single batch
 │
 └── types/                # Core DTOs (test_result, test_suite, coverage_metrics, path_prediction)
 ```
@@ -205,19 +200,19 @@ src/covxplore/
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Runner as GenerationFlowRunner
-    participant Flow as GenerationFlow
+    participant Runner as generate()
+    participant Flow as LangGraph StateGraph
     participant Builder as PromptBuilder
     participant Strat as ReasoningStrategy
     participant LLM as LLM (DeepSeek / Local)
     participant Val as DriverContractValidator
-    participant Tool as ExecuteTestcaseBatchTool
+    participant Tool as execute_batch
     participant AkaUT as AkaUT Agent Server
     participant State as CoverageState
 
-    Runner->>Flow: kickoff(config)
-    Flow->>Flow: initialize(): fetch static context & seed CoverageState
-    loop For batch 1 to max_batches (until HardStop or terminal condition)
+    Runner->>Flow: invoke with run config
+    Flow->>Flow: load_context: fetch static context and seed CoverageState
+    loop While the conditional edge routes to generate_batch
         Flow->>Builder: task_description(suite, gaps, prior_feedback)
         Builder->>Flow: formatted_prompt
         Flow->>Strat: generate_batch(reasoning_input)
@@ -271,8 +266,8 @@ Untrusted C++ code emitted by LLMs is guarded at multiple levels before touching
    - Forbids defining `int main()` or standalone top-level functions (since AkaUT wraps `test_body` inside a void harness function).
    - Project-specific guards (e.g., forbidding illegal direct constructions of `XMLDocument` in `tinyxml2`).
 
-2. **Compiler Namespace Auto-Retry ([`AkaUTExecutor`](file:///e:/Workspace/covxplore-rw/src/covxplore/driver/executor.py))**:
-   - When GCC/Clang fails with `"has not been declared"` or `"suggested alternative: 'xxx::yyy'"`, the executor automatically applies one deterministic qualification fix and retries compilation.
+2. **Compiler Namespace Auto-Retry ([`execute_batch`](src/covxplore/tools/execute_testcase.py))**:
+   - On a matching GCC namespace suggestion, batch execution applies one deterministic qualification fix, validates the corrected body, and retries once.
 
 3. **Coverage Redundancy & Streak Protections ([`CoverageState`](file:///e:/Workspace/covxplore-rw/src/covxplore/coverage/state.py))**:
    - Tests that produce zero new statement or branch coverage (after `min_suite_size`) are flagged `is_redundant=True`.

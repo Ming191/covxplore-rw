@@ -1,13 +1,9 @@
 """Deterministic namespace recovery from compiler diagnostics, not LLM guesses."""
 
-import asyncio
-
 from covxplore.agents.schemas import GenerateTestAction
 from covxplore.api_client import ExecuteResult
-from covxplore.tools.execute_testcase import (
-    ExecuteTestcaseBatchTool,
-    _qualify_suggested_cpp_type,
-)
+from covxplore.tools.execute_testcase import _qualify_suggested_cpp_type, execute_batch
+from covxplore.types import TestSuite
 
 
 DIAGNOSTIC = (
@@ -61,12 +57,13 @@ def test_recompile_once_after_namespace_repair_records_corrected_body():
             })
 
     fake = FakeExecutor()
-    tool = ExecuteTestcaseBatchTool(executor=fake)
+    suite = TestSuite("function")
     candidate = GenerateTestAction(
         test_name="ns_retry",
         test_body='String value; std::stringstream input("key:"); jsonxx::parse_identifier(input,value);',
     )
-    result = asyncio.run(tool._execute_one("function", candidate))
+    execute_batch(suite, [candidate], executor=fake, min_suite_size=1)
+    (result,) = suite.tests
     assert len(fake.calls) == 2
     assert result.status == "PASSED"
     assert result.test_body.startswith("jsonxx::String value;")
@@ -83,8 +80,9 @@ def test_namespace_repair_is_bounded_to_single_retry():
             })
 
     fake = AlwaysFails()
-    tool = ExecuteTestcaseBatchTool(executor=fake)
+    suite = TestSuite("function")
     candidate = GenerateTestAction(test_name='retry_bounded', test_body='String value;')
-    result = asyncio.run(tool._execute_one("func", candidate))
+    execute_batch(suite, [candidate], executor=fake, min_suite_size=1)
+    (result,) = suite.tests
     assert fake.calls == 2
     assert result.status == "COMPILE_ERROR"

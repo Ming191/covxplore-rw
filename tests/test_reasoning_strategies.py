@@ -1,5 +1,7 @@
 import json
 
+from langchain_core.messages import AIMessage
+
 from covxplore.api_client import ExecutionPath, PathStep
 from covxplore.prompts.config import ReasoningTechnique
 from covxplore.reasoning.strategies import (
@@ -14,9 +16,9 @@ class FakeLLM:
         self.responses = iter(responses)
         self.prompts = []
 
-    def call(self, messages, response_model=None):
+    def invoke(self, messages, **kwargs):
         self.prompts.append(messages[-1]["content"])
-        return next(self.responses)
+        return AIMessage(content=next(self.responses))
 
 
 def _input():
@@ -34,14 +36,7 @@ def test_direct_uses_one_call():
     assert len(llm.prompts) == 1
 
 
-def test_native_structured_output_preserves_test_body():
-    class NativeLLM(FakeLLM):
-        native_structured_output = True
-
-        def call(self, messages, response_model=None):
-            self.prompts.append(messages[-1]["content"])
-            return response_model.model_validate_json(next(self.responses))
-
+def test_json_output_preserves_test_body():
     response = json.dumps(
         {
             "candidates": [
@@ -53,7 +48,7 @@ def test_native_structured_output_preserves_test_body():
         }
     )
     result = get_reasoning_strategy(
-        ReasoningTechnique.NONE, NativeLLM([response])
+        ReasoningTechnique.NONE, FakeLLM([response])
     ).generate_batch(_input())
 
     assert result.candidates[0].test_name == "native"
@@ -61,17 +56,8 @@ def test_native_structured_output_preserves_test_body():
 
 
 def test_generated_test_body_joins_lines_without_literal_newlines():
-    class NativeLLM(FakeLLM):
-        native_structured_output = True
-
-        def call(self, messages, response_model=None):
-            return response_model.model_validate(
-                {"candidates": [{"test_body_lines": ["int x = 1;", "f(x);"]}]}
-            )
-
-    result = get_reasoning_strategy(
-        ReasoningTechnique.NONE, NativeLLM([])
-    ).generate_batch(_input())
+    response = json.dumps({"candidates": [{"test_body_lines": ["int x = 1;", "f(x);"]}]})
+    result = get_reasoning_strategy(ReasoningTechnique.NONE, FakeLLM([response])).generate_batch(_input())
 
     assert result.candidates[0].test_body == "int x = 1;\nf(x);"
 

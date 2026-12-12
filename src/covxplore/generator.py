@@ -32,7 +32,7 @@ class ExperimentMetadata:
     llm_provider: str
     model_id: str
     temperature: float
-    max_tokens: int
+    max_tokens: int | None
     seed: int | None
     prompt_version: str
     context_version: str
@@ -59,12 +59,12 @@ class ExperimentMetadata:
             prompt_hash = None
         return cls(
             reasoning_technique=config.prompt_variant,
-            provider_thinking=s.llm_thinking,
+            provider_thinking=None,
             llm_provider=provider,
             model_id=model_id,
             temperature=s.llm_temperature,
-            max_tokens=s.max_tokens,
-            seed=s.llm_seed,
+            max_tokens=None,
+            seed=None,
             prompt_version=s.prompt_version,
             context_version=config.context_version,
             max_batches=config.max_batches,
@@ -269,9 +269,9 @@ class GenerationResult:
 
 
 def generate(config: GenerationConfig, console: Console | None = None) -> GenerationResult:
-    from covxplore.flows.generation_flow import GenerationFlowRunner
+    from covxplore.generation.graph import run_graph
 
-    return GenerationFlowRunner(console=console or Console()).run(config)
+    return run_graph(config, console)
 
 
 def _print_result_summary(result: GenerationResult, console: Console | None = None) -> None:

@@ -1,22 +1,5 @@
-from types import SimpleNamespace
-
-from covxplore.generation.tokens import (
-    TokenLedger,
-    TokenTotals,
-    reconcile_suite_tokens,
-    totals_from_crew,
-)
+from covxplore.generation.tokens import TokenLedger, TokenTotals, reconcile_suite_tokens
 from covxplore.types import TestResult, TestSuite
-
-
-class _CrewInst:
-    def __init__(self, prompt=0, completion=0):
-        self._crew = SimpleNamespace(
-            usage_metrics=SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion)
-        )
-
-    def crew(self):
-        return self._crew
 
 
 def _result(name, status="PASSED", in_tokens=0, out_tokens=0):
@@ -29,31 +12,14 @@ def _result(name, status="PASSED", in_tokens=0, out_tokens=0):
     )
 
 
-def test_token_ledger_accumulates_crew_totals():
-    ledger = TokenLedger()
-    ledger.record_crew(_CrewInst(10, 20))
-    ledger.record_crew(_CrewInst(3, 4))
-    assert ledger.crew == TokenTotals(prompt=13, completion=24)
-
-
-def test_token_totals_calculate_usage_after_interrupted_kickoff():
-    class Crew:
-        usage_metrics = None
-
-        def calculate_usage_metrics(self):
-            return SimpleNamespace(prompt_tokens=11, completion_tokens=22)
-
-    assert totals_from_crew(Crew()) == TokenTotals(prompt=11, completion=22)
-
-
-def test_finalize_uses_crew_usage():
+def test_finalize_uses_model_usage():
     suite = TestSuite(function_path="f")
     suite.tests = [_result("pass")]
     ledger = TokenLedger()
-    ledger.record_crew(_CrewInst(1, 2))
-    assert ledger.finalize_suite(suite) == TokenTotals(prompt=1, completion=2)
-    assert ledger.source == "crew"
-    assert (suite.tests[0].token_input, suite.tests[0].token_output) == (1, 2)
+    ledger.totals.add(TokenTotals(1, 2))
+    ledger.totals.add(TokenTotals(3, 4))
+    assert ledger.finalize_suite(suite) == TokenTotals(prompt=4, completion=6)
+    assert (suite.tests[0].token_input, suite.tests[0].token_output) == (4, 6)
 
 
 def test_reconcile_suite_tokens_distributes_to_eligible_statuses_with_remainder():

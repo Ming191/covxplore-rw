@@ -125,8 +125,8 @@ When modifying `covxplore`, adhere to the following rules:
 | **AkaUT Client** | [`src/covxplore/api_client.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/api_client.py) | HTTP client for AkaUT endpoints. |
 | **Coverage State** | [`src/covxplore/coverage/state.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/coverage/state.py) | Tracks cumulative covered statements & branches. |
 | **Path Guidance** | [`src/covxplore/generation/path_guidance.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/generation/path_guidance.py) | Computes LCS ordered trace matches and branch diagnostics. |
-| **Generation Flow** | [`src/covxplore/flows/generation_flow.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/flows/generation_flow.py) | CrewAI Flow controlling the execution batches. |
-| **Execution Tool** | [`src/covxplore/tools/execute_testcase.py`](file:///e:/Workspace/covxplore-rw/src/covxplore/tools/execute_testcase.py) | Tool executing batch testcases and raising `HardStop`. |
+| **Generation Graph** | [`src/covxplore/generation/graph.py`](src/covxplore/generation/graph.py) | LangGraph workflow routing batches by stop reason. |
+| **Batch Execution** | [`src/covxplore/tools/execute_testcase.py`](src/covxplore/tools/execute_testcase.py) | Validates, executes, and merges test candidates. |
 
 ---
 
@@ -134,13 +134,13 @@ When modifying `covxplore`, adhere to the following rules:
 
 ### Issue: "AkaUTError: ... connection refused"
 - **Cause**: AkaUT AgentServer is not running on `http://localhost:8080`.
-- **Fix**: Launch `e:\Workspace\akautauto\start-agent-server.ps1` in a separate PowerShell session. For tests, monkeypatch `AkaUTClient` / `AkaUTExecutor` as done in `tests/test_generation_flow.py`.
+- **Fix**: Launch `e:\Workspace\akautauto\start-agent-server.ps1` in a separate PowerShell session. For tests, monkeypatch `AkaUTClient` / `AkaUTExecutor` as done in `tests/test_generation_graph.py`.
 
-### Issue: "HardStop: redundant_streak"
+### Stop reason: `redundant_streak`
 - **Cause**: The LLM produced `redundant_streak_limit` (default: 3) consecutive tests that added zero new statement or branch coverage.
 - **Normal Behavior**: This is the expected termination condition when a function's reachable coverage is exhausted.
 
-### Issue: "HardStop: fail_streak"
+### Stop reason: `fail_streak`
 - **Cause**: All test candidates in `fail_streak_limit` (default: 3) consecutive batches failed compilation or crashed AkaUT.
 - **Fix**: Check `execute_log` in the summary JSON to see GCC compiler diagnostics. Missing headers or types usually indicate `ContextAgent` or `context-v2` needs to provide additional declaration context.
 

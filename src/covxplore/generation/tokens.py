@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
 
 from covxplore.status import TestStatus
+from covxplore.types import TestSuite
 
 
 @dataclass
@@ -15,90 +15,21 @@ class TokenTotals:
     def total(self) -> int:
         return self.prompt + self.completion
 
-    def add(self, other: "TokenTotals") -> None:
+    def add(self, other: TokenTotals) -> None:
         self.prompt += other.prompt
         self.completion += other.completion
-
-    def to_dict(self) -> dict:
-        return {
-            "prompt": self.prompt,
-            "completion": self.completion,
-            "total": self.total,
-        }
 
 
 @dataclass
 class TokenLedger:
-    crew: TokenTotals = field(default_factory=TokenTotals)
-    chosen: TokenTotals = field(default_factory=TokenTotals)
-    source: Literal["none", "crew"] = "none"
+    totals: TokenTotals = field(default_factory=TokenTotals)
 
-    def record_crew(self, crew_inst) -> None:
-        self.crew.add(totals_from_crew(crew_inst))
-
-    def finalize_suite(self, suite) -> TokenTotals:
-        if self.crew.total > 0:
-            self.chosen = TokenTotals(self.crew.prompt, self.crew.completion)
-            self.source = "crew"
-        else:
-            self.chosen = TokenTotals()
-            self.source = "none"
-        reconcile_suite_tokens(suite, self.chosen)
-        return self.chosen
-
-    def to_dict(self) -> dict:
-        return {
-            "crew": self.crew.to_dict(),
-            "chosen": self.chosen.to_dict(),
-            "source": self.source,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict | None) -> "TokenLedger":
-        data = data or {}
-        ledger = cls()
-        ledger.crew = _totals_from_dict(data.get("crew"))
-        ledger.chosen = _totals_from_dict(data.get("chosen"))
-        ledger.source = data.get("source") or "none"
-        return ledger
+    def finalize_suite(self, suite: TestSuite) -> TokenTotals:
+        reconcile_suite_tokens(suite, self.totals)
+        return self.totals
 
 
-def _totals_from_dict(data: dict | None) -> TokenTotals:
-    data = data or {}
-    return TokenTotals(
-        prompt=int(data.get("prompt") or 0),
-        completion=int(data.get("completion") or 0),
-    )
-
-
-def totals_from_crew(crew_inst) -> TokenTotals:
-    try:
-        if crew_inst is None:
-            return TokenTotals()
-        totals = totals_from_usage_metrics(getattr(crew_inst, "usage_metrics", None))
-        if totals.total > 0:
-            return totals
-        if hasattr(crew_inst, "calculate_usage_metrics"):
-            totals = totals_from_usage_metrics(crew_inst.calculate_usage_metrics())
-            if totals.total > 0:
-                return totals
-        if hasattr(crew_inst, "crew"):
-            return totals_from_usage_metrics(crew_inst.crew().usage_metrics)
-        return TokenTotals()
-    except Exception:
-        return TokenTotals()
-
-
-def totals_from_usage_metrics(metrics) -> TokenTotals:
-    if not metrics:
-        return TokenTotals()
-    return TokenTotals(
-        prompt=int(getattr(metrics, "prompt_tokens", 0) or 0),
-        completion=int(getattr(metrics, "completion_tokens", 0) or 0),
-    )
-
-
-def reconcile_suite_tokens(suite, totals: TokenTotals) -> None:
+def reconcile_suite_tokens(suite: TestSuite, totals: TokenTotals) -> None:
     if suite.total_input_tokens > 0 or suite.total_output_tokens > 0 or totals.total == 0:
         return
     eligible = [

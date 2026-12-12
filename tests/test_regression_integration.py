@@ -8,7 +8,7 @@ from covxplore.api_client import ExecuteResult
 from covxplore.coverage.state import CoverageState
 from covxplore.generation.stop_reasons import StopPolicy
 from covxplore.prompts.registry import get_reasoning_variants
-from covxplore.tools.execute_testcase import ExecuteTestcaseBatchTool, RunContext
+from covxplore.tools import execute_batch
 from covxplore.types import CoverageDetail, TestResult, TestSuite
 
 
@@ -85,26 +85,22 @@ class _Executor:
 
 
 def test_path_metadata_survives_execution_and_scores_trace():
-    run = RunContext()
-    suite = run.reset_suite("fake.cpp::f()", "run")
+    suite = TestSuite("fake.cpp::f()")
     executor = _Executor()
-    tool = ExecuteTestcaseBatchTool(run_context=run, executor=executor)
-    feedback = tool._run([_candidate("p1", [(3, "TRUE")])])
+    outcome = execute_batch(suite, [_candidate("p1", [(3, "TRUE")])], executor=executor, min_suite_size=1)
     assert len(executor.calls) == 1
     assert suite.tests[0].path_prediction.path_id == "p1"
     assert suite.tests[0].path_prediction.full_path_match is True
-    assert "Accepted: p1(PASSED" in feedback
+    assert "Accepted: p1(PASSED" in outcome.feedback
 
 
 def test_path_prefix_is_pruned_before_execution():
-    run = RunContext()
-    suite = run.reset_suite("fake.cpp::f()", "run")
+    suite = TestSuite("fake.cpp::f()")
     executor = _Executor()
-    tool = ExecuteTestcaseBatchTool(run_context=run, executor=executor)
-    tool._run([
+    execute_batch(suite, [
         _candidate("short", [(3, "TRUE")]),
         _candidate("long", [(3, "TRUE"), (6, "FALSE")]),
-    ])
+    ], executor=executor, min_suite_size=1)
     # A proper prefix of a longer expected path adds no distinct trajectory,
     # so only the longest path is executed.
     assert len(executor.calls) == 1

@@ -2,7 +2,7 @@
 
 ## Project overview
 
-Covxplore is a Python 3.10+ statement/branch coverage-driven C/C++ test-generation experiment. It uses one CrewAI agent to generate typed candidate batches, executes them through AkaUT, and feeds coverage gaps and execution feedback into the next batch.
+Covxplore is a Python 3.10+ statement/branch coverage-driven C/C++ test-generation experiment. A LangGraph workflow generates typed candidate batches, executes them through AkaUT, and feeds coverage gaps and execution feedback into the next batch.
 
 Generation requires AkaUT's Java API process, defaulting to `http://localhost:8080`.
 
@@ -37,21 +37,20 @@ Settings come from environment variables or `.env` via `covxplore.config.Setting
 - `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL`.
 - `LOCAL_API_KEY`, `LOCAL_BASE_URL`, `LOCAL_MODEL`.
 - `MAX_BATCHES`, `REDUNDANT_STREAK_LIMIT`, `FAIL_STREAK_LIMIT`, `REQUEST_TIMEOUT_SEC`.
-- `LLM_TEMPERATURE`, `LLM_SEED`, `LLM_THINKING`, `MAX_TOKENS`.
+- `LLM_TEMPERATURE`, `LLM_TIMEOUT_SEC`, `LLM_MAX_RETRIES` (DeepSeek retries). Token cap, thinking mode and seed use provider defaults.
 
 ## Architecture notes
 
 - `covxplore.main` owns `covxplore-gen`, `covxplore-ablate`, and `covxplore-pipeline`.
-- `covxplore.flows.generation_flow` runs the fixed loop: static context and source, coverage gaps and prior execution feedback, typed LLM batch, AkaUT execution, repeat.
-- `covxplore.generation.runner` exposes `StrategyRunner` (wraps one canonical `ReasoningStrategy`) and `build_crew` for direct, CoT, and CFG path-guided generation.
-- `covxplore.tools.execute_testcase.ExecuteTestcaseBatchTool` validates untrusted test bodies, executes them, merges structural coverage, and raises deterministic stop conditions.
+- `covxplore.generation.graph` loads context, generates a batch through the chosen `ReasoningStrategy`, executes it, and routes by `StopPolicy`.
+- `covxplore.llm` builds `ChatDeepSeek` or `ChatOpenAI` for the configured endpoint.
+- `covxplore.tools.execute_testcase.execute_batch` validates untrusted test bodies, executes them through AkaUT, and merges structural coverage.
 - `covxplore.prompts` keeps infrastructure fixed and varies only `none`, `cot`, or `path_guided`.
 - `covxplore.generator.GenerationResult` freezes experiment metadata and emits JSON; `covxplore.experiment.flat_row` emits router-training CSV rows.
 - `covxplore.ablation` and `covxplore.pipeline` run repeated treatment matrices.
 
 ## Development cautions
 
-- Check current CrewAI docs with Context7 before changing CrewAI agents, tasks, flows, LLM execution, or structured output.
 - Keep generated-test validation in `covxplore.driver` and `covxplore.tools.execute_testcase`; LLM-generated C++ is untrusted.
 - Keep all non-reasoning infrastructure identical across treatments.
 - Tests must not require a live AkaUT server.
